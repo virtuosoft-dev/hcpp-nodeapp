@@ -115,7 +115,8 @@ if ( ! class_exists( 'NodeApp') ) {
             $hcpp->add_action( 'v_delete_web_domain_ssl_force', [ $this, 'update_nginx_files'] );
 
             // Re-announce nginx config files after commands that rewrite them (including nested
-            // rebuilds that fire no per-domain hook), and reload once if a listener changed a file.
+            // rebuilds that fire no per-domain hook). When a listener changed a file, request a
+            // debounced reload (nodeapp_debounce.sh) so bursts of commands cause one nginx reload.
             foreach ( self::NGINX_CONF_COMMANDS as $cmd ) {
                 $hcpp->add_action( $cmd . '_output', [ $this, 'after_nginx_conf_write' ] );
             }
@@ -258,9 +259,30 @@ if ( ! class_exists( 'NodeApp') ) {
         }
 
         /**
+         * Queue the given conf folders for the debounced nodeapp_nginx_modified reload and (re)start
+         * the debounce timer. nodeapp_debounce.sh waits for 5 seconds of quiet, so a burst of
+         * commands results in a single event flush and a single nginx reload.
+         */
+        private function queue_nginx_reload( $folders ) {
+            $queued = file_exists( self::NGINX_MODIFIED ) ? file( self::NGINX_MODIFIED, FILE_IGNORE_NEW_LINES ) : [];
+            foreach ( $folders as $folder ) {
+                $parse = explode( '/', $folder );
+                if ( count( $parse ) < 6 ) continue;
+                $user = $parse[2];
+                $domain = $parse[5];
+                $entry = "$user $domain";
+                if ( ! in_array( $entry, $queued, true ) ) {
+                    file_put_contents( self::NGINX_MODIFIED, $entry . "\n", FILE_APPEND | LOCK_EX );
+                    $queued[] = $entry;
+                }
+            }
+            shell_exec( 'nohup ' . escapeshellarg( __DIR__ . '/nodeapp_debounce.sh' ) . ' > /dev/null 2>&1 &' );
+        }
+
+        /**
          * Post hook (<command>_output): fire nodeapp_nginx_confs_written for all nodeapp domain conf
-         * folders so plugins can re-apply their changes, then reload nginx once if a listener
-         * actually changed a file. The reload runs with bin_actions=1 so plugin hooks don't re-enter.
+         * folders so plugins can re-apply their changes. If a listener changed a file, queue those
+         * domains for the debounced reload (one nginx reload after a burst of commands).
          */
         public function after_nginx_conf_write( $output = null ) {
             global $hcpp;
@@ -270,12 +292,16 @@ if ( ! class_exists( 'NodeApp') ) {
                 $before = $this->nginx_conf_hashes( $folders );
                 $hcpp->do_action( 'nodeapp_nginx_confs_written', $folders );
                 $after = $this->nginx_conf_hashes( $folders );
-                if ( $before !== $after ) {
-                    $out = [];
-                    $rc = 1;
-                    exec( 'env bin_actions=1 /usr/local/hestia/bin/v-restart-proxy 2>&1', $out, $rc );
-                    $hcpp->log( 'after_nginx_conf_write: nginx reloaded after config changes (rc ' . $rc . ')' );
+                $changed = [];
+                foreach ( $folders as $folder ) {
+                    $conf = $folder . '/nginx.conf';
+                    $ssl = $folder . '/nginx.ssl.conf';
+                    if ( ( $before[$conf] ?? null ) !== ( $after[$conf] ?? null ) ||
+                        ( $before[$ssl] ?? null ) !== ( $after[$ssl] ?? null ) ) {
+                        $changed[] = $folder;
+                    }
                 }
+                if ( ! empty( $changed ) ) $this->queue_nginx_reload( $changed );
             } catch ( \Throwable $e ) {
                 $hcpp->log( 'after_nginx_conf_write: ' . $e->getMessage() );
             }
