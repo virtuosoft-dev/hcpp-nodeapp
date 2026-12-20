@@ -17,6 +17,25 @@ if ( ! class_exists( 'NodeApp') ) {
         // Queue of "user domain" lines with modified nginx files; kept out of world-writable /tmp
         const NGINX_MODIFIED = '/usr/local/hestia/data/hcpp/nodeapp_nginx_modified';
 
+        // Hestia commands that (re)write a site's nginx.conf / nginx.ssl.conf and restore the
+        // stock templates. Pluginable only fires hooks for the outermost command, so every entry
+        // point is listed; after them nodeapp_nginx_confs_written is fired for all nodeapp domains.
+        const NGINX_CONF_COMMANDS = [
+            'v_add_web_domain_ssl', 'v_change_web_domain_sslcert',
+            'v_add_web_domain_ssl_force', 'v_add_web_domain_ssl_hsts', 'v_delete_web_domain_ssl_hsts',
+            'v_rebuild_web_domain', 'v_rebuild_web_domains', 'v_rebuild_all',
+            'v_change_web_domain_proxy_tpl', 'v_change_web_domain_tpl', 'v_change_web_domain_backend_tpl',
+            'v_add_web_domain_proxy', 'v_add_web_domain_alias', 'v_delete_web_domain_alias',
+            'v_change_web_domain_ip', 'v_change_web_domain_sslhome', 'v_change_web_domain_docroot',
+            'v_change_web_domain_name', 'v_change_domain_owner',
+            'v_suspend_domain', 'v_unsuspend_domain',
+            'v_suspend_web_domain', 'v_unsuspend_web_domain',
+            'v_suspend_web_domains', 'v_unsuspend_web_domains',
+            'v_suspend_user', 'v_unsuspend_user',
+            'v_restore_user', 'v_restore_web_domain', 'v_restore_web_domain_restic',
+            'v_update_web_templates',
+        ];
+
         /**
          * Scan the nodeapp folder for .config.js files and allocate a port for each
          */
@@ -94,6 +113,12 @@ if ( ! class_exists( 'NodeApp') ) {
             $hcpp->add_action( 'v_delete_web_domain_ssl', [ $this, 'update_nginx_files'] );
             $hcpp->add_action( 'v_add_web_domain_ssl_force', [ $this, 'update_nginx_files'] );
             $hcpp->add_action( 'v_delete_web_domain_ssl_force', [ $this, 'update_nginx_files'] );
+
+            // Re-announce nginx config files after commands that rewrite them (including nested
+            // rebuilds that fire no per-domain hook), and reload once if a listener changed a file.
+            foreach ( self::NGINX_CONF_COMMANDS as $cmd ) {
+                $hcpp->add_action( $cmd . '_output', [ $this, 'after_nginx_conf_write' ] );
+            }
 
             $hcpp->add_custom_page( 'nodeapp', __DIR__ . '/pages/nodeapp.php' );
             $hcpp->add_custom_page( 'nodeapplog', __DIR__ . '/pages/nodeapplog.php' );
@@ -206,6 +231,55 @@ if ( ! class_exists( 'NodeApp') ) {
             if ( $restart ) {
                 $hcpp->run( "v-restart-proxy" );
             }
+        }
+
+        /**
+         * Conf folders for every nodeapp-backed domain (those with a generated nginx.conf_nodeapp)
+         */
+        private function nodeapp_conf_folders() {
+            $folders = [];
+            foreach ( (array) glob( '/home/*/conf/web/*', GLOB_ONLYDIR ) as $folder ) {
+                if ( file_exists( $folder . '/nginx.conf_nodeapp' ) ) $folders[] = $folder;
+            }
+            return $folders;
+        }
+
+        /**
+         * Snapshot of the nginx config files that plugins may modify during nodeapp_nginx_confs_written
+         */
+        private function nginx_conf_hashes( $folders ) {
+            $hashes = [];
+            foreach ( $folders as $folder ) {
+                foreach ( [ '/nginx.conf', '/nginx.ssl.conf' ] as $file ) {
+                    if ( file_exists( $folder . $file ) ) $hashes[ $folder . $file ] = md5_file( $folder . $file );
+                }
+            }
+            return $hashes;
+        }
+
+        /**
+         * Post hook (<command>_output): fire nodeapp_nginx_confs_written for all nodeapp domain conf
+         * folders so plugins can re-apply their changes, then reload nginx once if a listener
+         * actually changed a file. The reload runs with bin_actions=1 so plugin hooks don't re-enter.
+         */
+        public function after_nginx_conf_write( $output = null ) {
+            global $hcpp;
+            try {
+                $folders = $this->nodeapp_conf_folders();
+                if ( empty( $folders ) ) return $output;
+                $before = $this->nginx_conf_hashes( $folders );
+                $hcpp->do_action( 'nodeapp_nginx_confs_written', $folders );
+                $after = $this->nginx_conf_hashes( $folders );
+                if ( $before !== $after ) {
+                    $out = [];
+                    $rc = 1;
+                    exec( 'env bin_actions=1 /usr/local/hestia/bin/v-restart-proxy 2>&1', $out, $rc );
+                    $hcpp->log( 'after_nginx_conf_write: nginx reloaded after config changes (rc ' . $rc . ')' );
+                }
+            } catch ( \Throwable $e ) {
+                $hcpp->log( 'after_nginx_conf_write: ' . $e->getMessage() );
+            }
+            return $output;
         }
 
         /**
@@ -1007,8 +1081,18 @@ if ( ! class_exists( 'NodeApp') ) {
          * Notify of any changes to the nginx config files
          */
         public function v_restart_proxy( $args ) {
+            global $hcpp;
             if ( file_exists( self::NGINX_MODIFIED ) ) {
                 $this->do_nginx_modified( false );
+            }
+            // Let plugins apply their nginx config edits before the reload that is about to happen
+            try {
+                $folders = $this->nodeapp_conf_folders();
+                if ( ! empty( $folders ) ) {
+                    $hcpp->do_action( 'nodeapp_nginx_confs_written', $folders );
+                }
+            } catch ( \Throwable $e ) {
+                $hcpp->log( 'v_restart_proxy nginx confs: ' . $e->getMessage() );
             }
             return $args;
         }
